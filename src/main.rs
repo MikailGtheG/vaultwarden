@@ -233,6 +233,16 @@ fn launch_info() {
     );
 }
 
+/// Rocket logs full request URIs, query strings included, which can carry access tokens.
+fn redact_framework_message(target: &str, message: &std::fmt::Arguments<'_>) -> String {
+    let message = message.to_string();
+    if target.starts_with("rocket") || target == "_" || target.ends_with("::_") {
+        util::redact_uri_queries(&message).into_owned()
+    } else {
+        message
+    }
+}
+
 fn init_logging() -> Result<log::LevelFilter, Error> {
     let levels = log::LevelFilter::iter().map(|lvl| lvl.as_str().to_lowercase()).collect::<Vec<String>>().join("|");
     let log_level_rgx_str = format!("^({levels})((,[^,=]+=({levels}))*)$");
@@ -351,6 +361,7 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
 
     if CONFIG.extended_logging() {
         logger = logger.format(|out, message, record| {
+            let message = redact_framework_message(record.target(), message);
             out.finish(format_args!(
                 "[{}][{}][{}] {}",
                 chrono::Local::now().format(&CONFIG.log_timestamp_format()),
@@ -360,7 +371,10 @@ fn init_logging() -> Result<log::LevelFilter, Error> {
             ));
         });
     } else {
-        logger = logger.format(|out, message, _| out.finish(format_args!("{message}")));
+        logger = logger.format(|out, message, record| {
+            let message = redact_framework_message(record.target(), message);
+            out.finish(format_args!("{message}"));
+        });
     }
 
     if let Some(log_file) = CONFIG.log_file() {

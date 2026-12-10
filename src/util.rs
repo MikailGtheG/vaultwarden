@@ -57,6 +57,15 @@ impl Fairing for AppHeaders {
         // Obsolete in modern browsers, unsafe (XS-Leak), and largely replaced by CSP
         res.set_raw_header("X-XSS-Protection", "0");
 
+        // A vault served over HTTPS must never be reachable over plain HTTP afterwards, otherwise an active
+        // network attacker can strip TLS on the first request. Keep a header set by the reverse proxy.
+        // No `includeSubDomains`, other services on sibling subdomains may legitimately still use HTTP.
+        if CONFIG.domain_origin().starts_with("https://")
+            && res.headers().get_one("Strict-Transport-Security").is_none()
+        {
+            res.set_raw_header("Strict-Transport-Security", "max-age=31536000");
+        }
+
         // The `Cross-Origin-Resource-Policy` header should not be set on images or on the `icon_external` route.
         // Otherwise some clients, like the Bitwarden Desktop, will fail to download the icons
         let mut is_image = true;
@@ -304,6 +313,28 @@ fn redact_query_values(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Rocket's own messages, like `No matching routes for GET /path?access_token=...`, contain the full
+/// request URI. Redact the query values of every URI in those messages, same as for our request log.
+pub fn redact_uri_queries(message: &str) -> std::borrow::Cow<'_, str> {
+    if !message.contains('?') {
+        return std::borrow::Cow::Borrowed(message);
+    }
+    let redacted = message
+        .split(' ')
+        .map(|word| match word.split_once('?') {
+            Some((path, query)) if path.starts_with('/') => {
+                // Keep sentence punctuation that follows the URI
+                let trimmed = query.trim_end_matches(['.', ',', ';', ')']);
+                let suffix = &query[trimmed.len()..];
+                format!("{path}?{}{suffix}", redact_query_values(trimmed))
+            }
+            _ => word.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::borrow::Cow::Owned(redacted)
 }
 
 // When extra is true, we ignore the whitelist above and also print the mounts
@@ -1078,6 +1109,17 @@ mod tests {
 
 #[cfg(test)]
 mod query_log_tests {
+    #[test]
+    fn test_redact_uri_queries_in_framework_messages() {
+        assert_eq!(
+            super::redact_uri_queries("No matching routes for GET /notifications/hub?access_token=eyJ.secret.sig."),
+            "No matching routes for GET /notifications/hub?access_token=….",
+        );
+        assert_eq!(super::redact_uri_queries("GET /api/x?a=1&b=2 done"), "GET /api/x?a=…&b=… done");
+        assert_eq!(super::redact_uri_queries("Is this a question? yes"), "Is this a question? yes");
+        assert_eq!(super::redact_uri_queries("no query here"), "no query here");
+    }
+
     use super::{MAX_LOGGED_QUERY_BYTES, redact_query_values};
 
     #[test]
