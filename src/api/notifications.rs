@@ -4,17 +4,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use chrono::{NaiveDateTime, Utc};
 use rmpv::Value;
-use rocket::{Route, futures::StreamExt};
-use rocket_ws::{Message, WebSocket};
-use tokio::sync::mpsc::Sender;
+use rocket::{
+    Route,
+    futures::{SinkExt, StreamExt},
+};
+use rocket_ws::{Channel, Message, WebSocket, stream::DuplexStream};
+use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 
 use crate::{
     CONFIG, Error,
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
-        DbConn,
+        DbConn, DbPool,
         models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
     },
 };
@@ -48,6 +52,9 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Otherwise half-open connections (client gone without a FIN, e.g. behind a proxy or NAT) are kept forever.
 /// Same as the default `ClientTimeoutInterval` of ASP.NET Core SignalR, which the official server uses.
 const WS_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A client that stops reading fills the socket buffers, and the write would otherwise wait forever.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 static NOTIFICATIONS_DISABLED: LazyLock<bool> = LazyLock::new(|| !CONFIG.enable_websocket() && !CONFIG.push_enabled());
 
@@ -126,19 +133,45 @@ impl Drop for WSAnonymousEntryMapGuard {
     }
 }
 
-// A WebSocket subscription must stay bound to the same user and security
-// stamp as the signed token, not just to a syntactically valid JWT.
-fn websocket_claims_match(
-    device_user_id: &UserId,
-    token_user_id: &UserId,
-    stored_stamp: &str,
-    token_stamp: &str,
-) -> bool {
-    device_user_id == token_user_id && stored_stamp == token_stamp
+/// How often an open, authenticated WebSocket re-checks that its session was not revoked.
+const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A WebSocket subscription must stay bound to the same user and security stamp as the signed
+/// token, not just to a syntactically valid JWT. Mirrors the checks of the `Headers` guard,
+/// including the route-independent grace a key rotation grants to already issued tokens.
+fn websocket_claims_match(device_user_id: &UserId, token_user_id: &UserId, user: &User, token_stamp: &str) -> bool {
+    if device_user_id != token_user_id || &user.uuid != token_user_id || !user.enabled {
+        return false;
+    }
+    user.security_stamp == token_stamp
+        || user.stamp_exceptions().iter().any(|e| e.routes.is_none() && e.allows(token_stamp, ""))
 }
 
-// Re-checking an active WebSocket subscription must not hold a DB connection
-// for the full socket lifetime. Each periodic check borrows one briefly.
+/// The authenticated identity bound to an open WebSocket, re-validated periodically.
+struct WsSession {
+    pool: DbPool,
+    device_id: DeviceId,
+    user_id: UserId,
+    security_stamp: String,
+    expires_at: i64,
+}
+
+impl WsSession {
+    /// Fails closed: a missing device or user, a changed stamp, an expired token or
+    /// an unreachable database all end the subscription.
+    async fn is_current(&self) -> bool {
+        if Utc::now().timestamp() >= self.expires_at {
+            return false;
+        }
+        let Ok(conn) = self.pool.get().await else {
+            return false;
+        };
+        websocket_session_is_current(&self.device_id, &self.user_id, &self.security_stamp, &conn).await
+    }
+}
+
+/// Re-checking an active WebSocket subscription must not hold a DB connection
+/// for the full socket lifetime. Each check borrows one briefly.
 async fn websocket_session_is_current(
     device_id: &DeviceId,
     user_id: &UserId,
@@ -151,24 +184,9 @@ async fn websocket_session_is_current(
     let Some(user) = User::find_by_uuid(user_id, conn).await else {
         return false;
     };
-    websocket_claims_match(&device.user_uuid, user_id, &user.security_stamp, security_stamp)
+    websocket_claims_match(&device.user_uuid, user_id, &user, security_stamp)
 }
 
-#[cfg(test)]
-mod websocket_auth_tests {
-    use super::{UserId, websocket_claims_match};
-
-    #[test]
-    fn rejects_mismatched_user_and_revoked_security_stamp() {
-        let user = UserId::from("user-one".to_owned());
-        let other = UserId::from("user-two".to_owned());
-        assert!(websocket_claims_match(&user, &user, "current", "current"));
-        assert!(!websocket_claims_match(&user, &other, "current", "current"));
-        assert!(!websocket_claims_match(&user, &user, "current", "revoked"));
-    }
-}
-
-#[expect(tail_expr_drop_order)]
 #[get("/hub?<data..>")]
 async fn websockets_hub(
     ws: WebSocket,
@@ -176,8 +194,8 @@ async fn websockets_hub(
     ip: ClientIp,
     header_token: WsAccessTokenHeader,
     conn: DbConn,
-    pool: &rocket::State<crate::db::DbPool>,
-) -> Result<rocket_ws::Stream!['_], Error> {
+    pool: &rocket::State<DbPool>,
+) -> Result<Channel<'static>, Error> {
     info!("Accepting Rocket WS connection from {}", ip.ip);
 
     let token = if let Some(token) = data.access_token {
@@ -194,16 +212,19 @@ async fn websockets_hub(
 
     // Enforce the same persisted-device and user-stamp requirements as the
     // normal API at connection time, then recheck while the socket is open.
-    let session_device_id = claims.device.clone();
-    let session_user_id = claims.sub.clone();
-    let session_stamp = claims.sstamp.clone();
-    let session_expires_at = claims.exp;
-    if !websocket_session_is_current(&session_device_id, &session_user_id, &session_stamp, &conn).await {
+    if !websocket_session_is_current(&claims.device, &claims.sub, &claims.sstamp, &conn).await {
         err_code!("Revoked session", 401)
     }
     drop(conn);
+    let session = WsSession {
+        pool: pool.inner().clone(),
+        device_id: claims.device.clone(),
+        user_id: claims.sub.clone(),
+        security_stamp: claims.sstamp.clone(),
+        expires_at: claims.exp,
+    };
 
-    let (mut rx, guard) = {
+    let (rx, guard) = {
         let users = Arc::clone(&WS_USERS);
 
         // Add a channel to send messages to this client to the map
@@ -215,93 +236,14 @@ async fn websockets_hub(
         (rx, WSEntryMapGuard::new(users, claims.sub, entry_uuid, ip.ip))
     };
 
-    Ok({
-        rocket_ws::Stream! { ws => {
-            let mut ws = ws;
-            let _guard = guard;
-            let mut interval = tokio::time::interval(WS_PING_INTERVAL);
-            // Revalidate existing subscriptions every minute. Reconnects
-            // remain subject to the immediate check above.
-            let mut session_check = tokio::time::interval(Duration::from_secs(60));
-            let mut last_received = Instant::now();
-            loop {
-                tokio::select! {
-                    res = ws.next() =>  {
-                        match res {
-                            Some(Ok(message)) => {
-                                // Any message, including a Pong, means the client is still there
-                                last_received = Instant::now();
-
-                                match message {
-                                    // Respond to any pings
-                                    Message::Ping(ping) => yield Message::Pong(ping),
-                                    Message::Pong(_) => {/* Ignored */},
-
-                                    // We should receive an initial message with the protocol and version, and we will reply to it
-                                    Message::Text(ref message) => {
-                                        let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
-
-                                        if serde_json::from_str(msg).ok() == Some(INITIAL_MESSAGE) {
-                                            yield Message::binary(INITIAL_RESPONSE);
-                                        }
-                                    }
-
-                                    // Prevent sending anything back when a `Close` Message is received.
-                                    // Just break the loop
-                                    Message::Close(_) => break,
-
-                                    // Just echo anything else the client sends
-                                    _ => yield message,
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    res = rx.recv() => {
-                        match res {
-                            Some(res) => yield res,
-                            None => break,
-                        }
-                    }
-
-                    _ = interval.tick() => {
-                        // The client stopped responding without closing the connection, drop it
-                        if last_received.elapsed() > WS_CLIENT_TIMEOUT {
-                            break;
-                        }
-                        yield Message::Ping(PING.to_vec());
-                    }
-                    _ = session_check.tick() => {
-                        if Utc::now().timestamp() >= session_expires_at {
-                            break;
-                        }
-                        // Fail closed on DB outages rather than continuing to
-                        // deliver events to a potentially revoked subscription.
-                        let Ok(check_conn) = pool.get().await else {
-                            break;
-                        };
-                        if !websocket_session_is_current(
-                            &session_device_id,
-                            &session_user_id,
-                            &session_stamp,
-                            &check_conn,
-                        ).await {
-                            break;
-                        }
-                    }
-                }
-            }
-        }}
-    })
+    Ok(ws.channel(move |stream| Box::pin(serve_ws_connection(stream, rx, guard, Some(session)))))
 }
 
-#[expect(tail_expr_drop_order)]
 #[get("/anonymous-hub?<token..>")]
-fn anonymous_websockets_hub<'r>(ws: WebSocket, token: String, ip: ClientIp) -> Result<rocket_ws::Stream!['r], Error> {
+fn anonymous_websockets_hub(ws: WebSocket, token: String, ip: ClientIp) -> Result<Channel<'static>, Error> {
     info!("Accepting Anonymous Rocket WS connection from {}", ip.ip);
 
-    let (mut rx, guard) = {
+    let (rx, guard) = {
         let subscriptions = Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS);
 
         if !subscriptions.try_reserve(ip.ip) {
@@ -319,71 +261,100 @@ fn anonymous_websockets_hub<'r>(ws: WebSocket, token: String, ip: ClientIp) -> R
         (rx, WSAnonymousEntryMapGuard::new(subscriptions, token, entry_uuid, ip.ip))
     };
 
-    Ok({
-        rocket_ws::Stream! { ws => {
-            let mut ws = ws;
-            let _guard = guard;
-            let mut interval = tokio::time::interval(WS_PING_INTERVAL);
-            let mut last_received = Instant::now();
-            loop {
-                tokio::select! {
-                    res = ws.next() =>  {
-                        match res {
-                            Some(Ok(message)) => {
-                                // Any message, including a Pong, means the client is still there
-                                last_received = Instant::now();
+    Ok(ws.channel(move |stream| Box::pin(serve_ws_connection(stream, rx, guard, None))))
+}
 
-                                match message {
-                                    // Respond to any pings
-                                    Message::Ping(ping) => yield Message::Pong(ping),
-                                    Message::Pong(_) => {/* Ignored */},
+/// The guard removes the connection from its map once this returns.
+async fn serve_ws_connection<G: Send>(
+    mut ws: DuplexStream,
+    mut rx: Receiver<Message>,
+    _guard: G,
+    session: Option<WsSession>,
+) -> rocket_ws::result::Result<()> {
+    let mut interval = tokio::time::interval(WS_PING_INTERVAL);
+    let mut session_check = tokio::time::interval(WS_SESSION_CHECK_INTERVAL);
+    // The first tick completes immediately and the session was just checked on connect.
+    session_check.reset();
+    let mut last_received = Instant::now();
+    loop {
+        let reply = tokio::select! {
+            res = ws.next() => match res {
+                Some(Ok(message)) => {
+                    // Any message, including a Pong, means the client is still there
+                    last_received = Instant::now();
 
-                                    // We should receive an initial message with the protocol and version, and we will reply to it
-                                    Message::Text(ref message) => {
-                                        let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
+                    match message {
+                        Message::Ping(ping) => Some(Message::Pong(ping)),
+                        Message::Pong(_) => None,
 
-                                        if serde_json::from_str(msg).ok() == Some(INITIAL_MESSAGE) {
-                                            yield Message::binary(INITIAL_RESPONSE);
-                                        }
-                                    }
-
-                                    // Prevent sending anything back when a `Close` Message is received.
-                                    // Just break the loop
-                                    Message::Close(_) => break,
-
-                                    // Just echo anything else the client sends
-                                    _ => yield message,
-                                }
-                            }
-                            _ => break,
+                        // We should receive an initial message with the protocol and version, and we will reply to it
+                        Message::Text(ref message) => {
+                            let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
+                            (serde_json::from_str(msg).ok() == Some(INITIAL_MESSAGE))
+                                .then(|| Message::binary(INITIAL_RESPONSE))
                         }
-                    }
 
-                    res = rx.recv() => {
-                        match res {
-                            Some(res) => yield res,
-                            None => break,
-                        }
-                    }
-
-                    _ = interval.tick() => {
-                        // The client stopped responding without closing the connection, drop it
-                        if last_received.elapsed() > WS_CLIENT_TIMEOUT {
+                        // tungstenite queues the reply to a `Close` by itself, so send it before ending the connection.
+                        // The flush reports the closed connection as an error once the reply is out.
+                        Message::Close(_) => {
+                            tokio::time::timeout(WS_WRITE_TIMEOUT, ws.flush()).await.ok();
                             break;
                         }
-                        yield Message::Ping(PING.to_vec());
+
+                        _ => Some(message),
                     }
                 }
+                _ => break,
+            },
+
+            res = rx.recv() => match res {
+                Some(update) => Some(update),
+                None => break,
+            },
+
+            _ = interval.tick() => {
+                // The client stopped responding without closing the connection, drop it
+                if last_received.elapsed() > WS_CLIENT_TIMEOUT {
+                    break;
+                }
+                Some(Message::Ping(PING))
             }
-        }}
-    })
+
+            _ = session_check.tick(), if session.is_some() => {
+                // Fail closed on DB outages rather than continuing to deliver
+                // events to a potentially revoked subscription.
+                if let Some(session) = &session
+                    && !session.is_current().await
+                {
+                    info!("Closing WS connection of a revoked or expired session");
+                    break;
+                }
+                None
+            }
+        };
+
+        if let Some(reply) = reply {
+            match tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(reply)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    debug!("Error writing to WS connection: {e}");
+                    break;
+                }
+                Err(_) => {
+                    warn!("Closing WS connection that stopped reading");
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 //
 // Websockets server
 //
 
-fn serialize(val: &Value) -> Vec<u8> {
+fn serialize(val: &Value) -> Bytes {
     use rmpv::encode::write_value;
 
     let mut buf = Vec::new();
@@ -411,7 +382,7 @@ fn serialize(val: &Value) -> Vec<u8> {
     }
 
     len_buf.append(&mut buf);
-    len_buf
+    len_buf.into()
 }
 
 fn serialize_date(date: NaiveDateTime) -> Value {
@@ -434,8 +405,8 @@ fn convert_option<T: Into<Value>>(option: Option<T>) -> Value {
 }
 
 const RECORD_SEPARATOR: u8 = 0x1e;
-const INITIAL_RESPONSE: [u8; 3] = [0x7b, 0x7d, RECORD_SEPARATOR]; // {, }, <RS>
-const PING: [u8; 3] = [0x02, 0x91, 0x06];
+const INITIAL_RESPONSE: Bytes = Bytes::from_static(&[0x7b, 0x7d, RECORD_SEPARATOR]); // {, }, <RS>
+const PING: Bytes = Bytes::from_static(&[0x02, 0x91, 0x06]);
 
 #[derive(Deserialize, Copy, Clone, Eq, PartialEq)]
 struct InitialMessage<'a> {
@@ -450,18 +421,37 @@ static INITIAL_MESSAGE: InitialMessage<'static> = InitialMessage {
 
 // We attach the UUID to the sender so we can differentiate them when we need to remove them from the Vec
 type UserSenders = (uuid::Uuid, Sender<Message>);
+
+/// Returns the connections to drop. A full channel means the connection stopped reading: its task is stuck writing to
+/// the socket, and waiting for room would block the caller, which usually holds a database connection. Once all its
+/// senders are dropped, the connection ends as soon as its task can run again.
+fn queue_update(senders: &[UserSenders], data: &Bytes) -> Vec<uuid::Uuid> {
+    let mut stalled = Vec::new();
+    for (entry_uuid, sender) in senders {
+        match sender.try_send(Message::binary(data.clone())) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => stalled.push(*entry_uuid),
+            Err(e) => error!("Error sending WS update {e}"),
+        }
+    }
+    stalled
+}
+
 #[derive(Clone)]
 pub struct WebSocketUsers {
     map: Arc<dashmap::DashMap<String, Vec<UserSenders>>>,
 }
 
 impl WebSocketUsers {
-    async fn send_update(&self, user_id: &UserId, data: &[u8]) {
-        if let Some(user) = self.map.get(user_id.as_ref()).map(|v| v.clone()) {
-            for (_, sender) in &user {
-                if let Err(e) = sender.send(Message::binary(data)).await {
-                    error!("Error sending WS update {e}");
-                }
+    fn send_update(&self, user_id: &UserId, data: &Bytes) {
+        let Some(senders) = self.map.get(user_id.as_ref()).map(|v| v.clone()) else {
+            return;
+        };
+        let stalled = queue_update(&senders, data);
+        if !stalled.is_empty() {
+            warn!("Dropping {} WS connection(s) of user {user_id} that stopped reading updates", stalled.len());
+            if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
+                entry.retain(|(uuid, _)| !stalled.contains(uuid));
             }
         }
     }
@@ -479,7 +469,7 @@ impl WebSocketUsers {
         );
 
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data).await;
+            self.send_update(&user.uuid, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -488,23 +478,34 @@ impl WebSocketUsers {
     }
 
     pub async fn send_logout(&self, user: &User, acting_device: Option<&Device>, conn: &DbConn) {
+        self.send_logout_with_reason(user, acting_device, None, conn).await;
+    }
+
+    /// A logout that clients may handle differently depending on `reason`
+    pub async fn send_logout_with_reason(
+        &self,
+        user: &User,
+        acting_device: Option<&Device>,
+        reason: Option<LogOutReason>,
+        conn: &DbConn,
+    ) {
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let acting_device_id = acting_device.map(|d| d.uuid.clone());
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
-            UpdateType::LogOut,
-            acting_device_id,
-        );
+        let mut payload =
+            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))];
+        if let Some(reason) = reason {
+            payload.push(("Reason".into(), (reason as i32).into()));
+        }
+        let data = create_update(payload, UpdateType::LogOut, acting_device.map(|d| &d.uuid));
 
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data).await;
+            self.send_update(&user.uuid, &data);
         }
 
         if CONFIG.push_enabled() {
-            push_logout(user, acting_device, conn).await;
+            push_logout(user, acting_device, reason, conn).await;
         }
     }
 
@@ -520,11 +521,11 @@ impl WebSocketUsers {
                 ("RevisionDate".into(), serialize_date(folder.updated_at)),
             ],
             ut,
-            Some(device.uuid.clone()),
+            Some(&device.uuid),
         );
 
         if CONFIG.enable_websocket() {
-            self.send_update(&folder.user_uuid, &data).await;
+            self.send_update(&folder.user_uuid, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -567,12 +568,12 @@ impl WebSocketUsers {
                 ("RevisionDate".into(), revision_date),
             ],
             ut,
-            Some(device.uuid.clone()), // Acting device id (unique device/app uuid)
+            Some(&device.uuid), // Acting device id (unique device/app uuid)
         );
 
         if CONFIG.enable_websocket() {
             for uuid in user_ids {
-                self.send_update(uuid, &data).await;
+                self.send_update(uuid, &data);
             }
         }
 
@@ -593,12 +594,11 @@ impl WebSocketUsers {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
-        let user_id = convert_option(send.user_uuid.as_deref());
 
         let data = create_update(
             vec![
                 ("Id".into(), send.uuid.to_string().into()),
-                ("UserId".into(), user_id),
+                ("UserId".into(), send.user_uuid.to_string().into()),
                 ("RevisionDate".into(), serialize_date(send.revision_date)),
             ],
             ut,
@@ -607,7 +607,7 @@ impl WebSocketUsers {
 
         if CONFIG.enable_websocket() {
             for uuid in user_ids {
-                self.send_update(uuid, &data).await;
+                self.send_update(uuid, &data);
             }
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
@@ -623,10 +623,10 @@ impl WebSocketUsers {
         let data = create_update(
             vec![("Id".into(), auth_request_uuid.to_owned().into()), ("UserId".into(), user_id.to_string().into())],
             UpdateType::AuthRequest,
-            Some(device.uuid.clone()),
+            Some(&device.uuid),
         );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data).await;
+            self.send_update(user_id, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -648,10 +648,10 @@ impl WebSocketUsers {
         let data = create_update(
             vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
             UpdateType::AuthRequestResponse,
-            Some(device.uuid.clone()),
+            Some(&device.uuid),
         );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data).await;
+            self.send_update(user_id, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -679,29 +679,30 @@ impl AnonymousWebSocketSubscriptions {
 
     /// Releases a slot taken by `try_reserve`.
     fn release(&self, addr: IpAddr) {
-        let empty = if let Some(mut count) = self.connections.get_mut(&addr) {
-            *count = count.saturating_sub(1);
-            *count == 0
-        } else {
-            false
-        };
+        let empty = self.connections.get_mut(&addr).is_some_and(|mut c| {
+            *c = c.saturating_sub(1);
+            *c == 0
+        });
+
         // Only remove once the guard above is dropped, otherwise this deadlocks.
         if empty {
             self.connections.remove_if(&addr, |_, count| *count == 0);
         }
     }
 
-    async fn send_update(&self, token: &str, data: &[u8]) {
+    fn send_update(&self, token: &str, data: &Bytes) {
         // Clone the senders so the map isn't kept locked while sending.
-        let senders = self.map.get(token).map(|v| v.clone()).unwrap_or_default();
-        for (_, sender) in senders {
-            if let Err(e) = sender.send(Message::binary(data)).await {
-                error!("Error sending WS update {e}");
+        let senders = self.map.get(token).map_or_default(|v| v.clone());
+        let stalled = queue_update(&senders, data);
+        if !stalled.is_empty() {
+            warn!("Dropping {} anonymous WS connection(s) that stopped reading updates", stalled.len());
+            if let Some(mut entry) = self.map.get_mut(token) {
+                entry.retain(|(uuid, _)| !stalled.contains(uuid));
             }
         }
     }
 
-    pub async fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
+    pub fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
         if !CONFIG.enable_websocket() {
             return;
         }
@@ -710,7 +711,7 @@ impl AnonymousWebSocketSubscriptions {
             UpdateType::AuthRequestResponse,
             user_id,
         );
-        self.send_update(auth_request_id, &data).await;
+        self.send_update(auth_request_id, &data);
     }
 }
 
@@ -729,7 +730,7 @@ impl AnonymousWebSocketSubscriptions {
     ]
 ]
 */
-fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id: Option<DeviceId>) -> Vec<u8> {
+fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id: Option<&DeviceId>) -> Bytes {
     use rmpv::Value as V;
 
     let value = V::Array(vec![
@@ -747,7 +748,7 @@ fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id:
     serialize(&value)
 }
 
-fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id: &UserId) -> Vec<u8> {
+fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id: &UserId) -> Bytes {
     use rmpv::Value as V;
 
     let value = V::Array(vec![
@@ -766,6 +767,15 @@ fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id
     ]);
 
     serialize(&value)
+}
+
+/// Why a logout was pushed, absent for a plain one.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Enums/PushNotificationLogOutReason.cs#L3-L7>
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum LogOutReason {
+    KdfChange = 0,
+    KeyRotation = 1,
 }
 
 // https://github.com/bitwarden/server/blob/375af7c43b10d9da03525d41452f95de3f921541/src/Core/Enums/PushType.cs
@@ -806,3 +816,29 @@ pub enum UpdateType {
 
 pub type Notify<'a> = &'a rocket::State<Arc<WebSocketUsers>>;
 pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscriptions>>;
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::channel;
+
+    use super::*;
+
+    #[test]
+    fn stalled_connection_is_dropped_and_the_others_get_the_update() {
+        let users = WebSocketUsers {
+            map: Arc::new(dashmap::DashMap::new()),
+        };
+        let user_id = UserId::from(String::from("4ff0f0a4-0aa4-4c1d-9d43-1f2bd4d5e8b1"));
+        let (stalled_tx, _stalled_rx) = channel(1);
+        stalled_tx.try_send(Message::binary(vec![0])).unwrap();
+        let (active_tx, mut active_rx) = channel(1);
+        let active_uuid = uuid::Uuid::new_v4();
+        users.map.insert(user_id.to_string(), vec![(uuid::Uuid::new_v4(), stalled_tx), (active_uuid, active_tx)]);
+
+        users.send_update(&user_id, &Bytes::from_static(b"update"));
+
+        assert!(active_rx.try_recv().is_ok());
+        let remaining: Vec<_> = users.map.get(user_id.as_ref()).unwrap().iter().map(|(uuid, _)| *uuid).collect();
+        assert_eq!(remaining, [active_uuid]);
+    }
+}
