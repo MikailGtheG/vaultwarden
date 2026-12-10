@@ -1,4 +1,7 @@
+use std::sync::LazyLock;
+
 use chrono::{TimeDelta, Utc};
+use dashmap::DashMap;
 
 use rocket::request::{FromRequest, Outcome, Request};
 
@@ -15,6 +18,27 @@ use crate::{
     error::{Error, ErrorKind},
     mail,
 };
+
+/// Wrong OTP guesses per (Send, email). Without a limit a 6 digit code, valid for 5 minutes, can be
+/// guessed as fast as the IP rate limits allow, and those can be spread over many addresses.
+/// Entries only exist for Sends with email verification and listed recipients, so this stays small.
+static SEND_OTP_FAILURES: LazyLock<DashMap<String, u8>> = LazyLock::new(DashMap::new);
+
+fn send_otp_key(send_id: &SendId, email: &str) -> String {
+    format!("{send_id}/{email}")
+}
+
+/// Records a wrong guess and reports whether the code is used up and has to be discarded.
+fn register_send_otp_failure(key: &str, limit: u8) -> bool {
+    let mut failures = SEND_OTP_FAILURES.entry(key.to_owned()).or_insert(0);
+    *failures = failures.saturating_add(1);
+    let exhausted = *failures >= limit.max(1);
+    drop(failures);
+    if exhausted {
+        SEND_OTP_FAILURES.remove(key);
+    }
+    exhausted
+}
 
 fn generate_send_access_claims(send_id: &SendId) -> BasicJwtClaims {
     let time_now = Utc::now();
@@ -122,8 +146,18 @@ impl SendTokens {
                     if let Some(code) = otp {
                         if let Some(db_otp) = o_otp {
                             if crypto::ct_eq(&code, &db_otp.code) && now < db_otp.expiration_date {
+                                SEND_OTP_FAILURES.remove(&send_otp_key(&send_id, &e));
                                 db_otp.delete(conn).await?;
                             } else {
+                                // Burn the code after `EMAIL_ATTEMPTS_LIMIT` wrong guesses, a new one has to be mailed
+                                if register_send_otp_failure(&send_otp_key(&send_id, &e), CONFIG.email_attempts_limit())
+                                {
+                                    warn!(
+                                        "Send {send_id}, too many wrong email OTP attempts from {}, code discarded",
+                                        ip.ip
+                                    );
+                                    db_otp.delete(conn).await?;
+                                }
                                 return Self::expected_error("Email OTP required", "email_and_otp_required");
                             }
                         } else {
@@ -137,8 +171,9 @@ impl SendTokens {
                         } else {
                             // SEND OTP CODE
                             let code = crypto::generate_email_token(CONFIG.email_token_size());
-                            let send_otp = SendOTP::new(send_id, &e, code.clone());
+                            let send_otp = SendOTP::new(send_id.clone(), &e, code.clone());
                             send_otp.save(conn).await?;
+                            SEND_OTP_FAILURES.remove(&send_otp_key(&send_id, &e));
                             if let Err(e) = mail::send_sends_otp(&e, &code).await {
                                 drop(send_otp.delete(conn).await);
                                 Err(e)?;
@@ -176,21 +211,6 @@ pub struct SendHeaders {
     pub send_id: SendId,
 }
 
-// Accept exactly one Bearer credential. Splitting from the right can accidentally
-// accept malformed headers such as "Basic Bearer <token>" or a bare JWT.
-fn parse_send_bearer(header: &str) -> Option<&str> {
-    // RFC 7235 allows one or more SP characters between the auth scheme and credentials.
-    let (scheme, credentials) = header.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("Bearer") {
-        return None;
-    }
-    let token = credentials.trim_start_matches(' ');
-    if token.is_empty() || token.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(token)
-}
-
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for SendHeaders {
     type Error = &'static str;
@@ -199,7 +219,7 @@ impl<'r> FromRequest<'r> for SendHeaders {
         let headers = request.headers();
 
         // Require a well-formed Bearer authorization header before validating the JWT.
-        let Some(access_token) = headers.get_one("Authorization").and_then(parse_send_bearer) else {
+        let Some(access_token) = headers.get_one("Authorization").and_then(auth::parse_bearer) else {
             err_handler!("No valid Bearer access token provided")
         };
 
@@ -216,7 +236,8 @@ impl<'r> FromRequest<'r> for SendHeaders {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_send_bearer;
+    use super::{SEND_OTP_FAILURES, register_send_otp_failure};
+    use crate::auth::parse_bearer as parse_send_bearer;
 
     #[test]
     fn accepts_standard_bearer_header() {
@@ -244,5 +265,23 @@ mod tests {
         ] {
             assert_eq!(parse_send_bearer(header), None, "unexpectedly accepted {header:?}");
         }
+    }
+
+    #[test]
+    fn send_otp_is_burned_after_the_attempt_limit() {
+        let key = "test-send/recipient@example.com".to_owned();
+        assert!(!register_send_otp_failure(&key, 3));
+        assert!(!register_send_otp_failure(&key, 3));
+        assert!(register_send_otp_failure(&key, 3));
+        // The counter starts over for the next code
+        assert!(!SEND_OTP_FAILURES.contains_key(&key));
+        assert!(!register_send_otp_failure(&key, 3));
+        SEND_OTP_FAILURES.remove(&key);
+    }
+
+    #[test]
+    fn send_otp_limit_zero_still_limits() {
+        let key = "test-send/zero@example.com".to_owned();
+        assert!(register_send_otp_failure(&key, 0));
     }
 }

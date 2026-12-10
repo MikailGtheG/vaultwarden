@@ -191,13 +191,7 @@ impl<'r> FromRequest<'r> for PublicToken {
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let headers = request.headers();
         // Get access_token
-        let access_token: &str = if let Some(a) = headers.get_one("Authorization") {
-            if let Some(split) = a.rsplit("Bearer ").next() {
-                split
-            } else {
-                err_handler!("No access token provided")
-            }
-        } else {
+        let Some(access_token) = headers.get_one("Authorization").and_then(auth::parse_bearer) else {
             err_handler!("No access token provided")
         };
         // Check JWT token is valid and get device and user from it

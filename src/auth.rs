@@ -664,6 +664,22 @@ impl<'r> FromRequest<'r> for ClientHeaders {
     }
 }
 
+/// Extracts the credentials of an `Authorization: Bearer <token>` header.
+/// Accepts exactly one Bearer credential. Splitting from the right, as was done before, also
+/// accepted malformed values such as `Basic Bearer <token>`, a bare JWT or trailing garbage.
+pub fn parse_bearer(header: &str) -> Option<&str> {
+    // RFC 7235 allows one or more SP characters between the auth scheme and credentials.
+    let (scheme, credentials) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let token = credentials.trim_start_matches(' ');
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
+}
+
 pub struct Headers {
     pub host: String,
     pub device: Device,
@@ -683,14 +699,8 @@ impl<'r> FromRequest<'r> for Headers {
             err_handler!("Error getting Client IP")
         };
 
-        // Get access_token
-        let access_token: &str = if let Some(a) = headers.get_one("Authorization") {
-            if let Some(split) = a.rsplit("Bearer ").next() {
-                split
-            } else {
-                err_handler!("No access token provided")
-            }
-        } else {
+        // Require a well-formed Bearer authorization header before validating the JWT.
+        let Some(access_token) = headers.get_one("Authorization").and_then(parse_bearer) else {
             err_handler!("No access token provided")
         };
 
@@ -1455,7 +1465,7 @@ impl<'r> FromRequest<'r> for WsAccessTokenHeader {
 
         // Get access_token
         let access_token = match headers.get_one("Authorization") {
-            Some(a) => a.rsplit("Bearer ").next().map(String::from),
+            Some(a) => parse_bearer(a).map(String::from),
             None => None,
         };
 

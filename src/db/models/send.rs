@@ -467,9 +467,14 @@ impl SendOTP {
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(sends_otp::table.filter(sends_otp::send_uuid.eq(&self.send_uuid)))
-                .execute(conn)
-                .map_res("Error deleting send_otp")
+            // Only this recipient's code, another recipient of the same Send may still be verifying
+            diesel::delete(
+                sends_otp::table
+                    .filter(sends_otp::send_uuid.eq(&self.send_uuid))
+                    .filter(sends_otp::email.eq(&self.email)),
+            )
+            .execute(conn)
+            .map_res("Error deleting send_otp")
         })
         .await
     }
