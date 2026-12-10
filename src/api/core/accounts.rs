@@ -2059,7 +2059,7 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
     if CONFIG.mail_enabled() {
         // Only check the token if we sent out an email...
         if let Some(ref val) = user.email_new_token {
-            if *val != data.token.into_string() {
+            if !crypto::ct_eq(val, data.token.into_string()) {
                 err!("Token mismatch");
             }
         } else {

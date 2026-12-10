@@ -112,6 +112,10 @@ pub async fn validate_totp_code(
 ) -> EmptyResult {
     use totp_lite::{Sha1, totp_custom};
 
+    // Rate limit per account as well as per IP, otherwise spreading the guesses over many
+    // addresses makes the 6 digit code brute forceable once the master password is known.
+    crate::ratelimit::check_limit_two_factor_user(user_id)?;
+
     let Ok(decoded_secret) = BASE32.decode(secret.as_bytes()) else {
         err!("Invalid TOTP secret")
     };
@@ -138,7 +142,7 @@ pub async fn validate_totp_code(
         let generated = totp_custom::<Sha1>(30, 6, &decoded_secret, time);
 
         // Check the given code equals the generated and if the time_step is larger then the one last used.
-        if generated == totp_code && time_step > twofactor.last_used {
+        if crypto::ct_eq(&generated, totp_code) && time_step > twofactor.last_used {
             // If the step does not equals 0 the time is drifted either server or client side.
             if step != 0 {
                 warn!("TOTP Time drift detected. The step offset is {step}");
@@ -149,7 +153,7 @@ pub async fn validate_totp_code(
             twofactor.last_used = time_step;
             twofactor.save(conn).await?;
             return Ok(());
-        } else if generated == totp_code && time_step <= twofactor.last_used {
+        } else if crypto::ct_eq(&generated, totp_code) && time_step <= twofactor.last_used {
             warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
             err!(
                 format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),

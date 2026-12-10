@@ -859,6 +859,14 @@ make_config! {
         /// Max burst size for unauthenticated requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `unauthenticated_ratelimit_seconds`. This is shared between several endpoints, so it needs to be more lenient than the login one
         unauthenticated_ratelimit_max_burst: u16, false, def, 50;
 
+        /// IPv6 rate limit prefix |> IPv6 clients are rate limited per network prefix of this length instead of per address, since every IPv6 customer owns at least a /64 and could otherwise rotate addresses to evade every rate limit. Must be between 32 and 128
+        ratelimit_ipv6_prefix:         u8,  false, def, 64;
+
+        /// Seconds between 2FA attempts per account |> Number of seconds, on average, between TOTP attempts for the same account, regardless of the client IP, before rate limiting kicks in. Stops brute forcing the 6 digit code from many addresses
+        two_factor_user_ratelimit_seconds:   u16, false, def, 30;
+        /// Max burst size for 2FA attempts per account |> Allow a burst of TOTP attempts per account of up to this size, while maintaining the average indicated by `two_factor_user_ratelimit_seconds`
+        two_factor_user_ratelimit_max_burst: u16, false, def, 10;
+
         /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address before rate limiting kicks in
         admin_ratelimit_seconds:       u16, false, def, 300;
         /// Max burst size for admin login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `admin_ratelimit_seconds`
@@ -1417,6 +1425,18 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
 
     if cfg.admin_ratelimit_max_burst < 1 {
         err!("`ADMIN_RATELIMIT_MAX_BURST` must be at least 1");
+    }
+
+    if !(32..=128).contains(&cfg.ratelimit_ipv6_prefix) {
+        err!("`RATELIMIT_IPV6_PREFIX` must be between 32 and 128");
+    }
+
+    if cfg.two_factor_user_ratelimit_seconds < 1 {
+        err!("`TWO_FACTOR_USER_RATELIMIT_SECONDS` must be at least 1 second");
+    }
+
+    if cfg.two_factor_user_ratelimit_max_burst < 1 {
+        err!("`TWO_FACTOR_USER_RATELIMIT_MAX_BURST` must be at least 1");
     }
 
     if cfg.unauthenticated_ratelimit_seconds < 1 {
