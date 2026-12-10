@@ -670,6 +670,25 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use chrono::NaiveDateTime;
+
+    fn test_send(data: String, expiration_date: Option<NaiveDateTime>, deletion_date: NaiveDateTime) -> Send {
+        Send::new(
+            SendType::File,
+            SendAuthType::None,
+            UserId::from("example-user".to_owned()),
+            "example".to_owned(),
+            None,
+            data,
+            "encrypted-key".to_owned(),
+            None,
+            None,
+            expiration_date,
+            deletion_date,
+            false,
+            false,
+        )
+    }
 
     #[test]
     fn file_download_checks_matching_id_and_send_type() {
@@ -680,13 +699,7 @@ mod security_tests {
             "fileName": "example.txt"
         });
         let deletion_date = Utc::now().naive_utc() + TimeDelta::try_hours(1).unwrap();
-        let mut send = Send::new(
-            SendType::File as i32,
-            "example".to_owned(),
-            send_data.to_string(),
-            "encrypted-key".to_owned(),
-            deletion_date,
-        );
+        let mut send = test_send(send_data.to_string(), None, deletion_date);
 
         assert!(check_send_file_id(&send, &file_id).is_ok());
         assert!(check_send_file_id(&send, &SendFileId::from("different".to_owned())).is_err());
@@ -698,13 +711,7 @@ mod security_tests {
     #[test]
     fn revoked_or_expired_send_is_not_accessible() {
         let now = Utc::now().naive_utc();
-        let mut send = Send::new(
-            SendType::File as i32,
-            "example".to_owned(),
-            "{}".to_owned(),
-            "encrypted-key".to_owned(),
-            now + TimeDelta::try_hours(1).unwrap(),
-        );
+        let mut send = test_send("{}".to_owned(), None, now + TimeDelta::try_hours(1).unwrap());
 
         assert!(send.is_accessible());
 

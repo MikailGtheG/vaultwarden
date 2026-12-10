@@ -58,7 +58,7 @@ def expect(ok,msg):
     print("PASS:",msg,flush=True)
 
 def socket_upgrade(path):
-    key=b64(os.urandom(16))
+    key=base64.b64encode(os.urandom(16)).decode()  # RFC 6455: 24 char standard Base64
     req=(f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
          f"Connection: Upgrade\r\nUpgrade: websocket\r\n"
          f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
@@ -70,7 +70,7 @@ def socket_upgrade(path):
 
 def open_ws(path):
     """Open a real WebSocket and retain the socket for ongoing revocation checks."""
-    key=b64(os.urandom(16))
+    key=base64.b64encode(os.urandom(16)).decode()  # RFC 6455: 24 char standard Base64
     wire=(f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
           f"Connection: Upgrade\r\nUpgrade: websocket\r\n"
           f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n")
@@ -175,6 +175,9 @@ def cookie_test(scheme,trusted_proxy):
     status,res,_=request("POST","/admin/",urllib.parse.urlencode({"token":ADMIN_SECRET}),headers)
     cookie=next((value for name,value in res.items() if name.lower()=="set-cookie"),"")
     expect(("Secure" in cookie)==(scheme=="https" or trusted_proxy),"forwarded HTTPS trusted only from configured peer")
+    _,res,_=request("GET","/api/config")
+    hsts={k.lower():v for k,v in res.items()}.get("strict-transport-security")
+    expect((hsts=="max-age=31536000")==(scheme=="https"),"HSTS is sent exactly when the public origin is HTTPS")
 
 def security_tests(db,data,origin,active_check=False):
     uid=str(uuid.uuid4()); did=str(uuid.uuid4()); stamp=str(uuid.uuid4())
@@ -209,9 +212,9 @@ def security_tests(db,data,origin,active_check=False):
     sid=str(uuid.uuid4());fid="ci-file-"+str(uuid.uuid4())
     sd={"id":fid,"size":4,"fileName":"test.txt"}
     expiry=(NOW()+dt.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
-    insert(db,"sends",dict(uuid=sid,user_uuid=uid,name="CI Test File",atype=1,
+    insert(db,"sends",dict(uuid=sid,user_uuid=uid,name="CI Test File",atype=1,auth_type=2,
         data=json.dumps(sd),akey="synthetic-key",access_count=0,
-        creation_date=clock,revision_date=clock,deletion_date=expiry,disabled=0))
+        creation_date=clock,revision_date=clock,deletion_date=expiry,disabled=0,hide_email=0))
     folder=data/"sends"/sid;folder.mkdir(parents=True,exist_ok=True)
     (folder/fid).write_bytes(b"test")
     file_token=jwt(private,origin,"send",sid+"/"+fid)

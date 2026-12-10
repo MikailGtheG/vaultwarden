@@ -19,7 +19,10 @@ use crate::{
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn, DbPool,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId,
+            UserStampException,
+        },
     },
 };
 
@@ -134,17 +137,21 @@ impl Drop for WSAnonymousEntryMapGuard {
 }
 
 /// How often an open, authenticated WebSocket re-checks that its session was not revoked.
-const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 
 /// A WebSocket subscription must stay bound to the same user and security stamp as the signed
 /// token, not just to a syntactically valid JWT. Mirrors the checks of the `Headers` guard,
 /// including the route-independent grace a key rotation grants to already issued tokens.
 fn websocket_claims_match(device_user_id: &UserId, token_user_id: &UserId, user: &User, token_stamp: &str) -> bool {
-    if device_user_id != token_user_id || &user.uuid != token_user_id || !user.enabled {
-        return false;
-    }
-    user.security_stamp == token_stamp
-        || user.stamp_exceptions().iter().any(|e| e.routes.is_none() && e.allows(token_stamp, ""))
+    device_user_id == token_user_id
+        && &user.uuid == token_user_id
+        && user.enabled
+        && stamp_is_accepted(&user.security_stamp, &user.stamp_exceptions(), token_stamp)
+}
+
+/// Route specific exceptions are ignored, a WebSocket is not one of the routes they are meant for.
+fn stamp_is_accepted(stored_stamp: &str, exceptions: &[UserStampException], token_stamp: &str) -> bool {
+    stored_stamp == token_stamp || exceptions.iter().any(|e| e.routes.is_none() && e.allows(token_stamp, ""))
 }
 
 /// The authenticated identity bound to an open WebSocket, re-validated periodically.
@@ -185,6 +192,38 @@ async fn websocket_session_is_current(
         return false;
     };
     websocket_claims_match(&device.user_uuid, user_id, &user, security_stamp)
+}
+
+#[cfg(test)]
+mod websocket_auth_tests {
+    use super::{UserStampException, stamp_is_accepted};
+
+    fn exception(routes: Option<Vec<String>>, stamp: &str, expire_in: i64) -> UserStampException {
+        UserStampException {
+            routes,
+            security_stamp: stamp.to_owned(),
+            expire: chrono::Utc::now().timestamp() + expire_in,
+        }
+    }
+
+    #[test]
+    fn current_stamp_is_accepted_and_revoked_one_is_not() {
+        assert!(stamp_is_accepted("current", &[], "current"));
+        assert!(!stamp_is_accepted("current", &[], "revoked"));
+    }
+
+    #[test]
+    fn key_rotation_grace_is_honoured_but_route_exceptions_are_not() {
+        let exceptions = [
+            exception(None, "rotated", 60),
+            exception(Some(vec!["post_kdf".to_owned()]), "route-only", 60),
+            exception(None, "expired", -60),
+        ];
+        assert!(stamp_is_accepted("current", &exceptions, "rotated"));
+        assert!(!stamp_is_accepted("current", &exceptions, "route-only"));
+        assert!(!stamp_is_accepted("current", &exceptions, "expired"));
+        assert!(!stamp_is_accepted("current", &exceptions, "unknown"));
+    }
 }
 
 #[get("/hub?<data..>")]

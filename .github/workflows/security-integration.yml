@@ -32,8 +32,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssl libmariadb-dev-compat libpq-dev libssl-dev pkg-config
       - name: Set Rust version
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --no-self-update
-          rustup default 1.99.1
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
