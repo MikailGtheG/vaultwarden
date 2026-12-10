@@ -1257,6 +1257,18 @@ impl From<OrgMemberHeaders> for Headers {
 #[derive(Copy, Clone)]
 pub struct ClientIp {
     pub ip: IpAddr,
+    /// The client according to `X-Forwarded-For`, when it disagrees with the configured `IP_HEADER`.
+    /// Rate limits count both, see [`ClientIp::from_request`].
+    pub alt_ip: Option<IpAddr>,
+}
+
+impl ClientIp {
+    pub fn new(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            alt_ip: None,
+        }
+    }
 }
 
 /// Parses a single entry of `ip_header_trusted_proxies`, which can be a CIDR range or a plain IP.
@@ -1351,6 +1363,26 @@ fn warn_untrusted_ip_header(remote: Option<IpAddr>) {
     );
 }
 
+/// Warns, at most once per [`UNTRUSTED_PROXY_WARN_INTERVAL`], that the client IP header and X-Forwarded-For
+/// disagree. With a correctly configured proxy they name the same client, so either one is spoofed.
+fn warn_conflicting_ip_headers(ip: IpAddr, forwarded_for: IpAddr) {
+    static LAST_WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut guard = LAST_WARNED.lock().unwrap();
+        if guard.is_some_and(|at| at.elapsed() < UNTRUSTED_PROXY_WARN_INTERVAL) {
+            return;
+        }
+        *guard = Some(Instant::now());
+    }
+    warn!(
+        "The '{}' header ({ip}) and X-Forwarded-For ({forwarded_for}) name different clients. One of them is passed \
+         through from the client by your reverse proxy, so both are rate limited. Make the proxy overwrite '{}' \
+         (Apache: `RequestHeader set X-Real-IP \"%{{REMOTE_ADDR}}s\"`, Caddy: `header_up X-Real-IP {{remote_host}}`).",
+        CONFIG.ip_header(),
+        CONFIG.ip_header()
+    );
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ClientIp {
     type Error = ();
@@ -1358,19 +1390,36 @@ impl<'r> FromRequest<'r> for ClientIp {
     async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let remote = req.remote().map(|r| r.ip());
 
-        let ip = if CONFIG._ip_header_enabled() && ip_header_is_trusted(remote) {
-            client_ip_from_header(req, &CONFIG.ip_header(), |ip| ip_header_is_trusted(Some(ip)))
+        let (ip, forwarded_for) = if CONFIG._ip_header_enabled() && ip_header_is_trusted(remote) {
+            let header = CONFIG.ip_header();
+            let is_trusted = |ip| ip_header_is_trusted(Some(ip));
+            let ip = client_ip_from_header(req, &header, is_trusted);
+            // Proxies like Apache (mod_proxy), Caddy or cloudflared append the client to X-Forwarded-For, but pass a
+            // client supplied X-Real-IP through unchanged. Others, like nginx, set X-Real-IP but pass X-Forwarded-For
+            // through. From here we can't tell which header the proxy controls, so when both name a client and they
+            // disagree, the rate limits count both, and neither header alone lets a client pick its address.
+            let forwarded_for = if header.eq_ignore_ascii_case("X-Forwarded-For") {
+                None
+            } else {
+                client_ip_from_header(req, "X-Forwarded-For", is_trusted)
+            };
+            (ip, forwarded_for)
         } else {
             if CONFIG._ip_header_enabled() && req.headers().get_one(&CONFIG.ip_header()).is_some() {
                 warn_untrusted_ip_header(remote);
             }
-            None
+            (None, None)
         };
 
         let ip = ip.or(remote).unwrap_or_else(|| "0.0.0.0".parse().unwrap());
+        let alt_ip = forwarded_for.filter(|alt| alt.to_canonical() != ip.to_canonical());
+        if let Some(alt) = alt_ip {
+            warn_conflicting_ip_headers(ip, alt);
+        }
 
         Outcome::Success(Self {
             ip,
+            alt_ip,
         })
     }
 }

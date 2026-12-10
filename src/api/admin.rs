@@ -191,7 +191,7 @@ fn post_admin_login(
     let data = data.into_inner();
     let redirect = data.redirect;
 
-    if crate::ratelimit::check_limit_admin(&ip.ip).is_err() {
+    if crate::ratelimit::check_limit_admin(&ip).is_err() {
         return Err(AdminResponse::TooManyRequests(render_admin_login(
             Some("Too many requests, try again later."),
             redirect.as_deref(),

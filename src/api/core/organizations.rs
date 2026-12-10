@@ -2332,9 +2332,7 @@ mod org_import_tests {
                     device: Device::new("test".to_owned().into(), user_id.clone(), "test".into(), 1),
                     user,
                     membership,
-                    ip: crate::auth::ClientIp {
-                        ip: "127.0.0.1".parse().unwrap(),
-                    },
+                    ip: crate::auth::ClientIp::new("127.0.0.1".parse().unwrap()),
                 };
                 let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
                 let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
@@ -4308,9 +4306,7 @@ mod tests {
             membership: Membership::find_by_uuid(&member.uuid, conn).await.unwrap(),
             membership_type: MembershipType::Custom,
             org_id: member.org_uuid.clone(),
-            ip: crate::auth::ClientIp {
-                ip: "127.0.0.1".parse().unwrap(),
-            },
+            ip: crate::auth::ClientIp::new("127.0.0.1".parse().unwrap()),
         }
     }
 

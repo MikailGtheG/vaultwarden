@@ -7,7 +7,7 @@ use std::{
 
 use governor::{Quota, RateLimiter, clock::DefaultClock, state::keyed::DashMapStateStore};
 
-use crate::{CONFIG, Error, db::models::UserId};
+use crate::{CONFIG, Error, auth::ClientIp, db::models::UserId};
 
 type Limiter<T = IpAddr> = RateLimiter<T, DashMapStateStore<T>, DefaultClock>;
 
@@ -32,8 +32,9 @@ static LIMITER_UNAUTHENTICATED: LazyLock<Limiter> = LazyLock::new(|| {
     )
 });
 
-/// Keyed by account instead of by address: a 6 digit TOTP code can otherwise be brute forced by an
-/// attacker who knows the master password and spreads the guesses over many addresses.
+/// Keyed by account instead of by address: a 6 digit TOTP or email code can otherwise be brute forced by an
+/// attacker who knows the master password and spreads the guesses over many addresses, or sends them in parallel
+/// so that the stored attempt counters never see more than one failure.
 static LIMITER_TWO_FACTOR_USER: LazyLock<Limiter<UserId>> = LazyLock::new(|| {
     let seconds = Duration::from_secs(u64::from(CONFIG.two_factor_user_ratelimit_seconds()));
     let burst = NonZeroU32::new(u32::from(CONFIG.two_factor_user_ratelimit_max_burst()))
@@ -47,10 +48,6 @@ static LIMITER_TWO_FACTOR_USER: LazyLock<Limiter<UserId>> = LazyLock::new(|| {
 /// the full address lets a single client rotate through 2^64 keys and never hit a limit.
 /// IPv6 addresses are therefore grouped by `RATELIMIT_IPV6_PREFIX` (default /64), and IPv4-mapped
 /// addresses are treated as the IPv4 address they carry.
-fn ratelimit_key(ip: &IpAddr) -> IpAddr {
-    ratelimit_key_with_prefix(ip, CONFIG.ratelimit_ipv6_prefix())
-}
-
 fn ratelimit_key_with_prefix(ip: &IpAddr, prefix: u8) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
@@ -62,34 +59,41 @@ fn ratelimit_key_with_prefix(ip: &IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
-pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_UNAUTHENTICATED.check_key(&ratelimit_key(ip)) {
-        Ok(()) => Ok(()),
-        Err(_e) => {
-            err_code!("Too many requests", 429);
-        }
-    }
+/// Counts the request against `ip`, and against the X-Forwarded-For client too when the two disagree,
+/// so a client can't escape the limit by spoofing whichever header the reverse proxy passes through.
+fn check_client(limiter: &Limiter, ip: &ClientIp, ipv6_prefix: u8) -> bool {
+    let primary = ratelimit_key_with_prefix(&ip.ip, ipv6_prefix);
+    let primary_ok = limiter.check_key(&primary).is_ok();
+    let alt_ok = ip
+        .alt_ip
+        .map(|alt| ratelimit_key_with_prefix(&alt, ipv6_prefix))
+        .filter(|alt| alt != &primary)
+        .is_none_or(|alt| limiter.check_key(&alt).is_ok());
+    primary_ok && alt_ok
 }
 
-pub fn check_limit_login(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_LOGIN.check_key(&ratelimit_key(ip)) {
-        Ok(()) => Ok(()),
-        Err(_e) => {
-            err_code!("Too many login requests", 429);
-        }
+pub fn check_limit_unauthenticated(ip: &ClientIp) -> Result<(), Error> {
+    if !check_client(&LIMITER_UNAUTHENTICATED, ip, CONFIG.ratelimit_ipv6_prefix()) {
+        err_code!("Too many requests", 429);
     }
+    Ok(())
 }
 
-pub fn check_limit_admin(ip: &IpAddr) -> Result<(), Error> {
-    match LIMITER_ADMIN.check_key(&ratelimit_key(ip)) {
-        Ok(()) => Ok(()),
-        Err(_e) => {
-            err_code!("Too many admin requests", 429);
-        }
+pub fn check_limit_login(ip: &ClientIp) -> Result<(), Error> {
+    if !check_client(&LIMITER_LOGIN, ip, CONFIG.ratelimit_ipv6_prefix()) {
+        err_code!("Too many login requests", 429);
     }
+    Ok(())
 }
 
-/// Limits how many guessable second factor codes (TOTP) can be tried against one account,
+pub fn check_limit_admin(ip: &ClientIp) -> Result<(), Error> {
+    if !check_client(&LIMITER_ADMIN, ip, CONFIG.ratelimit_ipv6_prefix()) {
+        err_code!("Too many admin requests", 429);
+    }
+    Ok(())
+}
+
+/// Limits how many guessable codes (TOTP, email 2FA, protected action OTP) can be tried against one account,
 /// independent of how many addresses the attempts come from.
 pub fn check_limit_two_factor_user(user_id: &UserId) -> Result<(), Error> {
     match LIMITER_TWO_FACTOR_USER.check_key(user_id) {
@@ -136,5 +140,30 @@ mod tests {
         assert_eq!(ratelimit_key_with_prefix(&addr, 48), ip("2001:db8:1::"));
         assert_eq!(ratelimit_key_with_prefix(&addr, 0), ip("::"));
         assert_eq!(ratelimit_key_with_prefix(&addr, 200), addr);
+    }
+
+    #[test]
+    fn spoofing_either_header_does_not_escape_the_limit() {
+        let limiter: Limiter = RateLimiter::keyed(Quota::per_hour(NonZeroU32::new(3).unwrap()));
+        let real = ip("198.51.100.20");
+        // Apache-like: X-Real-IP spoofed, X-Forwarded-For has the real client
+        for i in 0..3 {
+            let spoofed = ClientIp {
+                ip: format!("203.0.113.{i}").parse().unwrap(),
+                alt_ip: Some(real),
+            };
+            assert!(check_client(&limiter, &spoofed, 64));
+        }
+        let spoofed = ClientIp {
+            ip: ip("203.0.113.99"),
+            alt_ip: Some(real),
+        };
+        assert!(!check_client(&limiter, &spoofed, 64));
+        // nginx-like: X-Real-IP real, X-Forwarded-For spoofed
+        let spoofed = ClientIp {
+            ip: real,
+            alt_ip: Some(ip("203.0.113.100")),
+        };
+        assert!(!check_client(&limiter, &spoofed, 64));
     }
 }

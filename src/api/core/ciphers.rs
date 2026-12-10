@@ -1640,7 +1640,8 @@ async fn share_cipher_by_uuid(
             if transfer_cipher {
                 let moved: i64 = Attachment::find_by_cipher(&cipher.uuid, conn).await.iter().map(|a| a.file_size).sum();
                 if moved > 0 {
-                    check_attachment_space(&cipher, moved, moved, conn).await?;
+                    // Inside the share transaction, so the quota lock is not kept, see `quota_lock`
+                    drop(check_attachment_space(&cipher, moved, moved, conn).await?);
                 }
             }
             for col_id in &shared_to_collections {
@@ -1746,17 +1747,25 @@ enum FileUploadType {
 
 /// Fails when `size` more bytes don't fit in the attachment storage of the cipher's owner.
 /// `size_adjust` credits bytes already counted as used, such as a v2 attachment's reserved record.
-async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, conn: &DbConn) -> EmptyResult {
-    let (limit_kb, already_used) = if let Some(ref user_id) = cipher.user_uuid {
+/// Returns the owner's quota lock: hold it until the attachment record is saved, see [`crate::util::quota_lock`].
+async fn check_attachment_space(
+    cipher: &Cipher,
+    size: i64,
+    size_adjust: i64,
+    conn: &DbConn,
+) -> api::ApiResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    let (limit_kb, already_used, guard) = if let Some(ref user_id) = cipher.user_uuid {
         let Some(limit_kb) = CONFIG.user_attachment_limit() else {
-            return Ok(());
+            return Ok(None);
         };
-        (limit_kb, Attachment::size_by_user(user_id, conn).await)
+        let guard = crate::util::quota_lock(format!("attachments-user/{user_id}")).await;
+        (limit_kb, Attachment::size_by_user(user_id, conn).await, guard)
     } else if let Some(ref org_id) = cipher.organization_uuid {
         let Some(limit_kb) = CONFIG.org_attachment_limit() else {
-            return Ok(());
+            return Ok(None);
         };
-        (limit_kb, Attachment::size_by_org(org_id, conn).await)
+        let guard = crate::util::quota_lock(format!("attachments-org/{org_id}")).await;
+        (limit_kb, Attachment::size_by_org(org_id, conn).await, guard)
     } else {
         err!("Cipher is neither owned by a user nor an organization");
     };
@@ -1778,7 +1787,7 @@ async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, co
         err!("Attachment storage limit exceeded with this file");
     }
 
-    Ok(())
+    Ok(Some(guard))
 }
 
 /// v2 API for creating an attachment associated with a cipher.
@@ -1815,7 +1824,7 @@ async fn post_attachment_v2(
         err!("Max file size is 525 MB.")
     }
 
-    check_attachment_space(&cipher, file_size, 0, &conn).await?;
+    let _quota = check_attachment_space(&cipher, file_size, 0, &conn).await?;
 
     let attachment_id = crypto::generate_attachment_id();
     let attachment =
@@ -1885,7 +1894,7 @@ async fn save_attachment(
         Some(a) => a.file_size, // v2 API
     };
 
-    check_attachment_space(&cipher, size, size_adjust, &conn).await?;
+    let quota = check_attachment_space(&cipher, size, size_adjust, &conn).await?;
 
     let file_id = match &attachment {
         Some(attachment) => attachment.id.clone(), // v2 API
@@ -1935,6 +1944,8 @@ async fn save_attachment(
         attachment.save(&conn).await?;
     }
 
+    // The record now counts as used, don't make the owner's other uploads wait for the file write
+    drop(quota);
     save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
 
     // With the v2 API, post_attachment_v2() already did this when it created the attachment record
@@ -3023,9 +3034,7 @@ mod custom_role_tests {
                     host: "http://localhost".into(),
                     device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 1),
                     user: User::find_by_uuid(&user.uuid, &conn).await.unwrap(),
-                    ip: ClientIp {
-                        ip: "127.0.0.1".parse().unwrap(),
-                    },
+                    ip: ClientIp::new("127.0.0.1".parse().unwrap()),
                 };
                 let result = put_cipher_share_selected(
                     Json(ShareSelectedCipherData {

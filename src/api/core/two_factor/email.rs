@@ -51,7 +51,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
     }
 
     // Ratelimit the login
-    crate::ratelimit::check_limit_login(&client_headers.ip.ip)?;
+    crate::ratelimit::check_limit_login(&client_headers.ip)?;
 
     // Get the user
     let email = data.email.as_ref().filter(|e| !e.is_empty());
@@ -195,9 +195,9 @@ async fn send_email(data: Json<SendEmailData>, headers: Headers, conn: DbConn) -
         err!("Email 2FA is disabled")
     }
 
-    if let Some(tf) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Email, &conn).await {
-        tf.delete(&conn).await?;
-    }
+    // The active email 2FA stays until the new address is verified, `email()` then replaces it. Deleting it here let a
+    // started and abandoned change remove the user's last 2FA method without `check_2fa_state`, bypassing an
+    // organization's two-step login policy.
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
     let twofactor_data = EmailTokenData::new(data.email, Some(generated_token));
@@ -279,6 +279,10 @@ pub async fn validate_email_code_str(
     ip: &std::net::IpAddr,
     conn: &DbConn,
 ) -> EmptyResult {
+    // The attempt counter below is read, compared and written back, so parallel guesses all see the same count and
+    // never reach `EMAIL_ATTEMPTS_LIMIT`. The per account limit holds regardless of concurrency and addresses.
+    crate::ratelimit::check_limit_two_factor_user(user_id)?;
+
     let mut email_data = EmailTokenData::from_json(data)?;
     let mut twofactor =
         TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await.map_res("Two factor not found")?;

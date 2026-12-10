@@ -267,6 +267,8 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
         err!("Send size can't be negative")
     }
 
+    // Held until the Send, whose size counts as used, is saved
+    let _quota = crate::util::quota_lock(format!("sends-user/{}", headers.user.uuid)).await;
     let size_limit = match CONFIG.user_send_limit() {
         Some(0) => err!("File uploads are disabled"),
         Some(limit_kb) => {

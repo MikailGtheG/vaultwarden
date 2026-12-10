@@ -862,9 +862,9 @@ make_config! {
         /// IPv6 rate limit prefix |> IPv6 clients are rate limited per network prefix of this length instead of per address, since every IPv6 customer owns at least a /64 and could otherwise rotate addresses to evade every rate limit. Must be between 32 and 128
         ratelimit_ipv6_prefix:         u8,  false, def, 64;
 
-        /// Seconds between 2FA attempts per account |> Number of seconds, on average, between TOTP attempts for the same account, regardless of the client IP, before rate limiting kicks in. Stops brute forcing the 6 digit code from many addresses
+        /// Seconds between 2FA attempts per account |> Number of seconds, on average, between TOTP and email code attempts for the same account, regardless of the client IP, before rate limiting kicks in. Stops brute forcing 6 digit codes from many addresses
         two_factor_user_ratelimit_seconds:   u16, false, def, 30;
-        /// Max burst size for 2FA attempts per account |> Allow a burst of TOTP attempts per account of up to this size, while maintaining the average indicated by `two_factor_user_ratelimit_seconds`
+        /// Max burst size for 2FA attempts per account |> Allow a burst of TOTP and email code attempts per account of up to this size, while maintaining the average indicated by `two_factor_user_ratelimit_seconds`
         two_factor_user_ratelimit_max_burst: u16, false, def, 10;
 
         /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address before rate limiting kicks in

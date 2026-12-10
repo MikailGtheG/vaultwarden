@@ -124,6 +124,9 @@ pub async fn validate_protected_action_otp(
     delete_if_valid: bool,
     conn: &DbConn,
 ) -> EmptyResult {
+    // Parallel guesses all read the same attempt count below, the per account limit holds regardless
+    crate::ratelimit::check_limit_two_factor_user(user_id)?;
+
     let mut pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
         .await
         .map_res("Protected action token not found, try sending the code again or restart the process")?;

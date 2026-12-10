@@ -75,7 +75,30 @@ fn should_block_ip(ip: IpAddr) -> bool {
         return false;
     }
 
-    !is_global(ip)
+    is_non_global_target(ip)
+}
+
+/// `is_global` treats the well-known NAT64 prefix `64:ff9b::/96` (RFC 6052) as global, but a NAT64 gateway translates
+/// such an address to the IPv4 address it embeds. `64:ff9b::a9fe:a9fe` reaches `169.254.169.254` (cloud metadata) and
+/// `64:ff9b::c0a8:101` reaches `192.168.1.1` on IPv6-only hosts. The deprecated IPv4-compatible `::a.b.c.d` form is
+/// checked the same way.
+fn is_non_global_target(ip: IpAddr) -> bool {
+    if !is_global(ip) {
+        return true;
+    }
+    embedded_ipv4(ip).is_some_and(|v4| !is_global(IpAddr::V4(v4)))
+}
+
+fn embedded_ipv4(ip: IpAddr) -> Option<std::net::Ipv4Addr> {
+    let IpAddr::V6(v6) = ip else {
+        return None;
+    };
+    let embedded = || {
+        let o = v6.octets();
+        std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])
+    };
+    // The NAT64 well-known prefix, and the deprecated IPv4-compatible form (`::` and `::1` are handled by `is_global`)
+    matches!(v6.segments(), [0x64, 0xff9b, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0, 0, _, _]).then(embedded)
 }
 
 fn should_block_address_regex(domain_or_ip: &str) -> bool {
@@ -647,5 +670,26 @@ mod tests {
     fn domain_too_long_rejected() {
         let big = "a.".repeat(130) + "test"; // > 253
         assert!(get_valid_host(&big).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nat64_tests {
+    use super::is_non_global_target;
+
+    fn blocked(s: &str) -> bool {
+        is_non_global_target(s.parse().unwrap())
+    }
+
+    #[test]
+    fn nat64_and_ipv4_compatible_addresses_are_checked_by_their_ipv4() {
+        assert!(blocked("64:ff9b::a9fe:a9fe")); // 169.254.169.254
+        assert!(blocked("64:ff9b::7f00:1")); // 127.0.0.1
+        assert!(blocked("64:ff9b::c0a8:101")); // 192.168.1.1
+        assert!(blocked("64:ff9b::a00:1")); // 10.0.0.1
+        assert!(blocked("::7f00:1")); // ::127.0.0.1
+        assert!(blocked("::a9fe:a9fe"));
+        assert!(!blocked("64:ff9b::808:808")); // 8.8.8.8
+        assert!(!blocked("2a00:1450:4001:82b::200e"));
     }
 }

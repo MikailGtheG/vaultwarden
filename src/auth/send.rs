@@ -19,25 +19,27 @@ use crate::{
     mail,
 };
 
-/// Wrong OTP guesses per (Send, email). Without a limit a 6 digit code, valid for 5 minutes, can be
-/// guessed as fast as the IP rate limits allow, and those can be spread over many addresses.
+/// OTP comparisons per (Send, email). Without a limit a 6 digit code, valid for 5 minutes, can be guessed as fast
+/// as the IP rate limits allow, and those can be spread over many addresses. Each attempt is counted *before* the
+/// code is compared, so parallel requests can't all slip in while the count is still low.
 /// Entries only exist for Sends with email verification and listed recipients, so this stays small.
-static SEND_OTP_FAILURES: LazyLock<DashMap<String, u8>> = LazyLock::new(DashMap::new);
+static SEND_OTP_ATTEMPTS: LazyLock<DashMap<String, u8>> = LazyLock::new(DashMap::new);
 
 fn send_otp_key(send_id: &SendId, email: &str) -> String {
     format!("{send_id}/{email}")
 }
 
-/// Records a wrong guess and reports whether the code is used up and has to be discarded.
-fn register_send_otp_failure(key: &str, limit: u8) -> bool {
-    let mut failures = SEND_OTP_FAILURES.entry(key.to_owned()).or_insert(0);
-    *failures = failures.saturating_add(1);
-    let exhausted = *failures >= limit.max(1);
-    drop(failures);
-    if exhausted {
-        SEND_OTP_FAILURES.remove(key);
-    }
-    exhausted
+/// Reserves one comparison of the current code. Returns `None` once `limit` comparisons were used, the code then
+/// has to be discarded, or `Some(true)` for the last allowed one, after which a wrong guess discards it.
+fn reserve_send_otp_attempt(key: &str, limit: u8) -> Option<bool> {
+    let limit = limit.max(1);
+    let mut attempts = SEND_OTP_ATTEMPTS.entry(key.to_owned()).or_insert(0);
+    *attempts = attempts.saturating_add(1);
+    let attempt = *attempts;
+    drop(attempts);
+    // Only a newly mailed code or a successful verification resets the count. Resetting it when the code is burned
+    // would let requests that already loaded the old code compare it again with a fresh count.
+    (attempt <= limit).then_some(attempt == limit)
 }
 
 fn generate_send_access_claims(send_id: &SendId) -> BasicJwtClaims {
@@ -145,13 +147,19 @@ impl SendTokens {
                 Some(e) if split.any(|s| s.trim() == e) => {
                     if let Some(code) = otp {
                         if let Some(db_otp) = o_otp {
+                            let key = send_otp_key(&send_id, &e);
+                            let Some(last_attempt) = reserve_send_otp_attempt(&key, CONFIG.email_attempts_limit())
+                            else {
+                                warn!("Send {send_id}, too many email OTP attempts from {}, code discarded", ip.ip);
+                                db_otp.delete(conn).await?;
+                                return Self::expected_error("Email OTP required", "email_and_otp_required");
+                            };
                             if crypto::ct_eq(&code, &db_otp.code) && now < db_otp.expiration_date {
-                                SEND_OTP_FAILURES.remove(&send_otp_key(&send_id, &e));
+                                SEND_OTP_ATTEMPTS.remove(&key);
                                 db_otp.delete(conn).await?;
                             } else {
                                 // Burn the code after `EMAIL_ATTEMPTS_LIMIT` wrong guesses, a new one has to be mailed
-                                if register_send_otp_failure(&send_otp_key(&send_id, &e), CONFIG.email_attempts_limit())
-                                {
+                                if last_attempt {
                                     warn!(
                                         "Send {send_id}, too many wrong email OTP attempts from {}, code discarded",
                                         ip.ip
@@ -173,7 +181,7 @@ impl SendTokens {
                             let code = crypto::generate_email_token(CONFIG.email_token_size());
                             let send_otp = SendOTP::new(send_id.clone(), &e, code.clone());
                             send_otp.save(conn).await?;
-                            SEND_OTP_FAILURES.remove(&send_otp_key(&send_id, &e));
+                            SEND_OTP_ATTEMPTS.remove(&send_otp_key(&send_id, &e));
                             if let Err(e) = mail::send_sends_otp(&e, &code).await {
                                 drop(send_otp.delete(conn).await);
                                 Err(e)?;
@@ -236,7 +244,7 @@ impl<'r> FromRequest<'r> for SendHeaders {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEND_OTP_FAILURES, register_send_otp_failure};
+    use super::{SEND_OTP_ATTEMPTS, reserve_send_otp_attempt};
     use crate::auth::parse_bearer as parse_send_bearer;
 
     #[test]
@@ -268,20 +276,35 @@ mod tests {
     }
 
     #[test]
-    fn send_otp_is_burned_after_the_attempt_limit() {
+    fn send_otp_allows_exactly_the_limit_of_comparisons() {
         let key = "test-send/recipient@example.com".to_owned();
-        assert!(!register_send_otp_failure(&key, 3));
-        assert!(!register_send_otp_failure(&key, 3));
-        assert!(register_send_otp_failure(&key, 3));
-        // The counter starts over for the next code
-        assert!(!SEND_OTP_FAILURES.contains_key(&key));
-        assert!(!register_send_otp_failure(&key, 3));
-        SEND_OTP_FAILURES.remove(&key);
+        assert_eq!(reserve_send_otp_attempt(&key, 3), Some(false));
+        assert_eq!(reserve_send_otp_attempt(&key, 3), Some(false));
+        assert_eq!(reserve_send_otp_attempt(&key, 3), Some(true));
+        assert_eq!(reserve_send_otp_attempt(&key, 3), None);
+        // Stays used up until a new code is mailed, which resets the count
+        assert_eq!(reserve_send_otp_attempt(&key, 3), None);
+        SEND_OTP_ATTEMPTS.remove(&key);
+        assert_eq!(reserve_send_otp_attempt(&key, 3), Some(false));
+        SEND_OTP_ATTEMPTS.remove(&key);
     }
 
     #[test]
-    fn send_otp_limit_zero_still_limits() {
+    fn send_otp_parallel_attempts_are_bounded() {
+        let key = "test-send/parallel@example.com".to_owned();
+        let allowed = std::thread::scope(|scope| {
+            #[expect(clippy::needless_collect, reason = "all threads have to be spawned before the first join")]
+            let handles: Vec<_> = (0..64).map(|_| scope.spawn(|| reserve_send_otp_attempt(&key, 3))).collect();
+            handles.into_iter().filter_map(|h| h.join().unwrap()).count()
+        });
+        assert_eq!(allowed, 3);
+        SEND_OTP_ATTEMPTS.remove(&key);
+    }
+
+    #[test]
+    fn send_otp_limit_zero_still_allows_one_comparison() {
         let key = "test-send/zero@example.com".to_owned();
-        assert!(register_send_otp_failure(&key, 0));
+        assert_eq!(reserve_send_otp_attempt(&key, 0), Some(true));
+        assert_eq!(reserve_send_otp_attempt(&key, 0), None);
     }
 }

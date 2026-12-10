@@ -25,6 +25,18 @@ use crate::{
     config::{PathType, SUPPORTED_FEATURE_FLAGS},
 };
 
+/// Serializes quota check and reservation per owner. Without it, parallel uploads all read the same
+/// "already used" total and each pass the limit, so `N` requests reserve `N` times the remaining space.
+/// Vaultwarden runs as a single process, so an in-memory lock covers every request.
+///
+/// Don't take this inside a database transaction: a concurrent holder may be waiting for the database.
+pub async fn quota_lock(key: String) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<dashmap::DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> =
+        std::sync::LazyLock::new(dashmap::DashMap::new);
+    let lock = std::sync::Arc::clone(&LOCKS.entry(key).or_default());
+    lock.lock_owned().await
+}
+
 pub struct AppHeaders();
 
 #[rocket::async_trait]

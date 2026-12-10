@@ -113,7 +113,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             passkey_login(data, &mut user_id, &conn, &client_header).await
         }
         "send_access" => {
-            crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip)?;
+            crate::ratelimit::check_limit_unauthenticated(&client_header.ip)?;
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.send_id.as_ref(), "send_id cannot be blank")?;
 
@@ -209,7 +209,7 @@ async fn sso_login(
     AuthMethod::Sso.check_scope(data.scope.as_ref())?;
 
     // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    crate::ratelimit::check_limit_login(ip)?;
 
     let (code, code_verifier) = match (data.code.as_ref(), data.code_verifier.as_ref()) {
         (None, _) => err!(
@@ -412,7 +412,7 @@ async fn password_login(
     AuthMethod::Password.check_scope(data.scope.as_ref())?;
 
     // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    crate::ratelimit::check_limit_login(ip)?;
 
     // Get the user
     let username = data.username.as_ref().unwrap().trim();
@@ -528,7 +528,7 @@ async fn passkey_login(
 ) -> JsonResult {
     let ip = &client_header.ip;
     AuthMethod::Webauthn.check_scope(data.scope.as_ref())?;
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    crate::ratelimit::check_limit_login(ip)?;
     if !webauthn_login::passkey_login_available() {
         err!("Passkey login is not available")
     }
@@ -774,7 +774,7 @@ async fn api_key_login(
 ) -> JsonResult {
     let ip = &client_header.ip;
     // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    crate::ratelimit::check_limit_login(ip)?;
 
     // Validate scope
     match data.scope.as_ref() {
@@ -1192,7 +1192,7 @@ async fn register_verification_email(
     ip: ClientIp,
     conn: DbConn,
 ) -> ApiResult<RegisterVerificationResponse> {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+    crate::ratelimit::check_limit_unauthenticated(&ip)?;
 
     let data = data.into_inner();
 
@@ -1255,7 +1255,7 @@ async fn register_verification_email_clicked(
 
 #[post("/accounts/register/finish", data = "<data>")]
 async fn register_finish(data: Json<RegisterData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+    crate::ratelimit::check_limit_unauthenticated(&ip)?;
     register(data, conn).await
 }
 
@@ -1345,7 +1345,7 @@ fn get_webauthn_login_assertion_options(ip: ClientIp) -> JsonResult {
         err!("Passkey login is not available")
     }
     // Rate limited: anyone can call it, and each call signs a token
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+    crate::ratelimit::check_limit_unauthenticated(&ip)?;
     webauthn_login::login_assertion_options()
 }
 

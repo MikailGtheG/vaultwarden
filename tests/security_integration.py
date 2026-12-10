@@ -135,7 +135,7 @@ def run_case(scheme, trusted_proxy=False):
             DATA_FOLDER=d, DATABASE_URL="sqlite://"+str(data/"db.sqlite3"),
             WEB_VAULT_ENABLED="false",DOMAIN=origin,ADMIN_TOKEN=ADMIN_SECRET,
             ROCKET_ADDRESS=HOST,ROCKET_PORT=str(PORT),LOG_LEVEL="warn",
-            JOB_POLL_INTERVAL_MS="0",SIGNUPS_ALLOWED="false",
+            JOB_POLL_INTERVAL_MS="0",SIGNUPS_ALLOWED="false",USER_SEND_LIMIT="1000",
             IP_HEADER_TRUSTED_PROXIES="127.0.0.1/32" if trusted_proxy else "203.0.113.0/24")
         with logs.open("wb") as log:
             proc=subprocess.Popen([BINARY],env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -244,6 +244,21 @@ def security_tests(db,data,origin,active_check=False):
     count=db.execute("SELECT access_count FROM sends WHERE uuid=?",(sid,)).fetchone()[0]
     expect(statuses.count(200)==1 and count==1,
         "concurrent Send accesses atomically respect max_access_count=1")
+
+    # Parallel uploads all read the same used total unless check and reservation are serialized.
+    # USER_SEND_LIMIT is 1000 KB, so only one of these 600 KB Sends fits.
+    api=jwt(private,origin,"login",uid,device=did,sstamp="new-stamp",
+        premium=True,name="Test",email="synthetic@example.invalid",email_verified=True,
+        devicetype="14",client_id="web",scope=["api","offline_access"],amr=["Application"])
+    deletion=(NOW()+dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    send_body=json.dumps({"type":1,"authType":2,"key":"2.synthetic","name":"2.synthetic",
+        "deletionDate":deletion,"disabled":False,"file":{"fileName":"2.synthetic"},"fileLength":600000})
+    def reserve(_):
+        return request("POST","/api/sends/file/v2",send_body,
+            {"Content-Type":"application/json","Authorization":"Bearer "+api})[0]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        statuses=list(pool.map(reserve,range(12)))
+    expect(statuses.count(200)==1,f"parallel Send uploads respect USER_SEND_LIMIT (statuses={sorted(statuses)})")
 
 if __name__=="__main__":
     expect(Path(BINARY).is_file(),"combined Vaultwarden test executable exists")
