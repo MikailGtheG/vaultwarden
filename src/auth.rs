@@ -1,6 +1,8 @@
 #[path = "auth/two_factor.rs"]
 pub mod two_factor;
 
+#[path = "auth/new_device.rs"]
+pub mod new_device;
 #[path = "auth/send.rs"]
 pub mod send;
 pub type SendTokens = send::SendTokens;

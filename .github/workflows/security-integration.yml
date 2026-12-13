@@ -6,12 +6,14 @@ on:
   push:
     paths:
       - "tests/security_integration.py"
+      - "tests/new_device_and_secrets_integration.py"
       - ".github/workflows/security-integration.yml"
       - "src/**"
       - "Cargo.*"
   pull_request:
     paths:
       - "tests/security_integration.py"
+      - "tests/new_device_and_secrets_integration.py"
       - ".github/workflows/security-integration.yml"
       - "src/**"
       - "Cargo.*"
@@ -42,3 +44,7 @@ jobs:
         run: cargo build --profile ci --features sqlite
       - name: Run live integration tests with synthetic data
         run: python3 tests/security_integration.py target/ci/vaultwarden
+      - name: Install SMTP sink for the mail based tests
+        run: python3 -m pip install --user aiosmtpd==1.4.6
+      - name: Run new device verification and secrets-at-rest tests
+        run: python3 tests/new_device_and_secrets_integration.py target/ci/vaultwarden

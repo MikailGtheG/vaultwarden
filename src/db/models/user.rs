@@ -222,7 +222,75 @@ impl User {
     }
 
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
-        self.totp_recover.as_ref().is_some_and(|c| crypto::ct_eq(recovery_code, c.to_lowercase()))
+        self.recovery_code().is_some_and(|c| crypto::ct_eq(recovery_code, c.to_lowercase()))
+    }
+
+    fn recovery_code_context(&self) -> String {
+        format!("users.totp_recover:{}", self.uuid)
+    }
+
+    /// The 2FA recovery code, decrypted when stored with `DATABASE_SECRETS_KEY`. `None` if there is none or it can't
+    /// be decrypted, so an unreadable code never matches.
+    pub fn recovery_code(&self) -> Option<String> {
+        let stored = self.totp_recover.as_ref()?;
+        if !stored.starts_with(crypto::DB_SECRET_PREFIX) {
+            return Some(stored.clone());
+        }
+        let plain =
+            crypto::db_secrets_key().and_then(|key| crypto::open_db_secret(key, &self.recovery_code_context(), stored));
+        if plain.is_none() {
+            error!("Can't decrypt the 2FA recovery code of user {}, check `DATABASE_SECRETS_KEY`", self.uuid);
+        }
+        plain
+    }
+
+    /// Stores the recovery code, encrypted when `DATABASE_SECRETS_KEY` is set.
+    pub fn set_recovery_code(&mut self, code: String) {
+        self.totp_recover = Some(match crypto::db_secrets_key() {
+            Some(key) => crypto::seal_db_secret(key, &self.recovery_code_context(), &code),
+            None => code,
+        });
+    }
+
+    /// Encrypts recovery codes still stored as plaintext. Runs at startup, does nothing without a key.
+    pub async fn encrypt_plaintext_recovery_codes(conn: &DbConn) -> EmptyResult {
+        let prefix = format!("{}%", crypto::DB_SECRET_PREFIX);
+        let users = conn
+            .run(move |conn| {
+                users::table
+                    .filter(users::totp_recover.is_not_null())
+                    .filter(users::totp_recover.not_like(prefix))
+                    .load::<Self>(conn)
+                    .expect("Error loading users")
+            })
+            .await;
+        if users.is_empty() {
+            return Ok(());
+        }
+        if crypto::db_secrets_key().is_none() {
+            warn!(
+                "{} 2FA recovery codes are stored as plaintext, set `DATABASE_SECRETS_KEY` to encrypt them",
+                users.len()
+            );
+            return Ok(());
+        }
+        let count = users.len();
+        for mut user in users {
+            let Some(code) = user.totp_recover.take() else {
+                continue;
+            };
+            user.set_recovery_code(code);
+            let (uuid, sealed) = (user.uuid.clone(), user.totp_recover.clone());
+            conn.run(move |conn| -> EmptyResult {
+                diesel::update(users::table.filter(users::uuid.eq(uuid)))
+                    .set(users::totp_recover.eq(sealed))
+                    .execute(conn)
+                    .map_res("Error encrypting recovery code")
+            })
+            .await?;
+        }
+        info!("Encrypted {count} 2FA recovery codes with `DATABASE_SECRETS_KEY`");
+        Ok(())
     }
 
     pub fn check_valid_api_key(&self, key: &str) -> bool {

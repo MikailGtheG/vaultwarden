@@ -91,6 +91,15 @@ async fn main() -> Result<(), Error> {
     schedule_jobs(pool.clone());
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
+    {
+        let conn = pool.get().await.unwrap();
+        if let Err(e) = db::models::TwoFactor::check_secrets_key(&conn).await {
+            error!("{}\nExiting Vaultwarden!", e.message());
+            exit(1);
+        }
+        db::models::TwoFactor::encrypt_plaintext_secrets(&conn).await.unwrap();
+        db::models::User::encrypt_plaintext_recovery_codes(&conn).await.unwrap();
+    }
 
     let extra_debug = matches!(level, log::LevelFilter::Trace | log::LevelFilter::Debug);
     launch_rocket(pool, extra_debug).await // Blocks until program termination.

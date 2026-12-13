@@ -580,6 +580,21 @@ pub async fn send_token(address: &str, token: &str) -> EmptyResult {
     send_email(address, &subject, body_html, body_text).await
 }
 
+pub async fn send_new_device_verification(address: &str, token: &str, device_name: &str, ip: &str) -> EmptyResult {
+    let (subject, body_html, body_text) = get_text(
+        "email/new_device_verification",
+        json!({
+            "url": CONFIG.domain(),
+            "img_src": CONFIG._smtp_img_src(),
+            "token": token,
+            "device_name": device_name,
+            "ip": ip,
+        }),
+    )?;
+
+    send_email(address, &subject, body_html, body_text).await
+}
+
 pub async fn send_change_email(address: &str, token: &str) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/change_email",

@@ -497,6 +497,22 @@ async fn password_login(
         )
     }
 
+    // Before `get_device`: a refused attempt must not leave the device behind as known. A login approved from another
+    // device (auth request) has been confirmed there already.
+    if data.auth_request.is_none()
+        && let Some(device_id) = &data.device_identifier
+        && auth::new_device::is_required(&user, device_id, conn).await
+    {
+        auth::new_device::verify(
+            &user,
+            device_id,
+            data.device_name.as_deref().unwrap_or("Unknown device"),
+            data.new_device_otp.as_deref(),
+            ip,
+        )
+        .await?;
+    }
+
     let mut device = get_device(&data, conn, &user).await?;
 
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
@@ -1312,6 +1328,10 @@ struct ConnectData {
     two_factor_remember: Option<i32>,
     #[field(name = uncased("authrequest"))]
     auth_request: Option<AuthRequestId>,
+    // Needed for new device verification, see `auth::new_device`
+    #[field(name = uncased("newdeviceotp"))]
+    #[field(name = uncased("new_device_otp"))]
+    new_device_otp: Option<String>,
 
     // Needed for authorization code
     #[field(name = uncased("code"))]

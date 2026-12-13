@@ -39,6 +39,7 @@ use super::{
 
 pub fn routes() -> Vec<rocket::Route> {
     routes![
+        resend_new_device_otp,
         profile,
         put_profile,
         post_profile,
@@ -108,6 +109,28 @@ impl KDFData {
             && self.kdf_memory == user.client_kdf_memory
             && self.kdf_parallelism == user.client_kdf_parallelism
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResendNewDeviceOtpData {
+    email: String,
+    master_password_hash: Option<String>,
+}
+
+/// Mails a new code for a pending new device verification, see `auth::new_device`. Unauthenticated, so it needs the
+/// master password hash and always answers 200, whether the account exists or not.
+#[post("/accounts/resend-new-device-otp", data = "<data>")]
+async fn resend_new_device_otp(data: Json<ResendNewDeviceOtpData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    crate::ratelimit::check_limit_login(&ip)?;
+    let data = data.into_inner();
+    if let Some(user) = User::find_by_mail(&data.email, &conn).await
+        && let Some(hash) = data.master_password_hash.as_deref()
+        && user.check_valid_password(hash)
+    {
+        crate::auth::new_device::resend(&user, &ip).await;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1060,12 +1083,14 @@ fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
     }
 
     if data.kdf == UserKdfType::Argon2id as i32 {
-        if data.kdf_iterations < 1 {
-            err!("Argon2 KDF iterations must be at least 1.")
+        // Bitwarden refuses a single iteration as well: with 1 pass Argon2id loses most of its time-memory trade-off
+        // protection, and below 16 MiB a GPU can run many guesses in parallel.
+        if data.kdf_iterations < 2 {
+            err!("Argon2 KDF iterations must be at least 2.")
         }
         if let Some(m) = data.kdf_memory {
-            if !(15..=1024).contains(&m) {
-                err!("Argon2 memory must be between 15 MB and 1024 MB.")
+            if !(16..=1024).contains(&m) {
+                err!("Argon2 memory must be between 16 MB and 1024 MB.")
             }
             user.client_kdf_memory = data.kdf_memory;
         } else {

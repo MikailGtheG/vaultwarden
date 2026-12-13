@@ -790,6 +790,15 @@ make_config! {
         /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid
         /// TOTP codes of the previous and next 30 seconds will be invalid.
         authenticator_disable_time_drift: bool, true, def, false;
+        /// Database secrets key |> 32 byte key (Base64, e.g. `openssl rand -base64 32`, or 64 hex digits) that encrypts
+        /// server-side secrets at rest: TOTP secrets, Duo keys, email and protected action codes and 2FA recovery codes.
+        /// Keep it outside the data folder (`DATABASE_SECRETS_KEY_FILE` with a Docker secret) and back it up separately:
+        /// without it these secrets can't be read and the affected 2FA methods stop working.
+        database_secrets_key:   Pass,   false,  option;
+        /// New device verification |> Users without two-step login must confirm a login from a device they never
+        /// logged in from with a code sent to their email, like Bitwarden's New Device Login Protection.
+        /// Needs working SMTP, it is skipped while mail is disabled.
+        new_device_verification: bool,  true,   def,    true;
 
         /// Passkey login extra origins |> Origins that may log in with a passkey besides the vault and the official Chromium
         /// extensions (Chrome Web Store, Edge and Opera add-ons), separated by commas. For Bitwarden clients with an origin
@@ -1427,6 +1436,12 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("`ADMIN_RATELIMIT_MAX_BURST` must be at least 1");
     }
 
+    if let Some(key) = &cfg.database_secrets_key
+        && crate::crypto::parse_db_secrets_key(key).is_none()
+    {
+        err!("`DATABASE_SECRETS_KEY` must be 32 bytes, as Base64 (`openssl rand -base64 32`) or as 64 hex digits");
+    }
+
     if !(32..=128).contains(&cfg.ratelimit_ipv6_prefix) {
         err!("`RATELIMIT_IPV6_PREFIX` must be between 32 and 128");
     }
@@ -1961,6 +1976,7 @@ where
     reg!("email/smtp_test", ".html");
     reg!("email/sso_change_email", ".html");
     reg!("email/twofactor_email", ".html");
+    reg!("email/new_device_verification", ".html");
     reg!("email/verify_email", ".html");
     reg!("email/welcome_must_verify", ".html");
     reg!("email/welcome", ".html");

@@ -77,21 +77,134 @@ impl TwoFactor {
     }
 }
 
+/// Encryption of server-side secrets at rest, see `DATABASE_SECRETS_KEY`
+impl TwoFactor {
+    /// Types whose `data` holds a secret: TOTP secrets, Duo keys and pending email / protected action codes.
+    /// YubiKey ids and WebAuthn public keys are not secret and stay readable for the data migrations.
+    fn has_secret_data(atype: i32) -> bool {
+        use TwoFactorType::*;
+        [
+            Authenticator as i32,
+            Email as i32,
+            Duo as i32,
+            OrganizationDuo as i32,
+            EmailVerificationChallenge as i32,
+            ProtectedActions as i32,
+        ]
+        .contains(&atype)
+    }
+
+    /// Binds the ciphertext to its owner and method, so it can't be copied into another account's row.
+    fn secret_context(user_uuid: &UserId, atype: i32) -> String {
+        format!("twofactor:{user_uuid}:{atype}")
+    }
+
+    /// The row as written to the database, with `data` encrypted when a key is configured.
+    fn for_storage(&self) -> Self {
+        let data = match crate::crypto::db_secrets_key() {
+            Some(key)
+                if Self::has_secret_data(self.atype) && !self.data.starts_with(crate::crypto::DB_SECRET_PREFIX) =>
+            {
+                crate::crypto::seal_db_secret(key, &Self::secret_context(&self.user_uuid, self.atype), &self.data)
+            }
+            _ => self.data.clone(),
+        };
+        Self {
+            uuid: self.uuid.clone(),
+            user_uuid: self.user_uuid.clone(),
+            atype: self.atype,
+            enabled: self.enabled,
+            data,
+            last_used: self.last_used,
+        }
+    }
+
+    /// The row as read from the database, with `data` decrypted. Legacy plaintext passes through. A value that can't be
+    /// decrypted (missing or wrong key, modified row) is kept as is, so the 2FA method fails closed instead of using it.
+    fn decrypted(mut self) -> Self {
+        if !self.data.starts_with(crate::crypto::DB_SECRET_PREFIX) {
+            return self;
+        }
+        let context = Self::secret_context(&self.user_uuid, self.atype);
+        match crate::crypto::db_secrets_key().and_then(|key| crate::crypto::open_db_secret(key, &context, &self.data)) {
+            Some(plain) => self.data = plain,
+            None => error!(
+                "Can't decrypt the two-step login data of type {} of user {}, check `DATABASE_SECRETS_KEY`",
+                self.atype, self.user_uuid
+            ),
+        }
+        self
+    }
+
+    /// Encrypts the secrets still stored as plaintext. Runs at startup and does nothing without a key.
+    pub async fn encrypt_plaintext_secrets(conn: &DbConn) -> EmptyResult {
+        let rows = conn
+            .run(|conn| {
+                twofactor::table
+                    .filter(twofactor::data.not_like(format!("{}%", crate::crypto::DB_SECRET_PREFIX)))
+                    .load::<Self>(conn)
+                    .expect("Error loading twofactor")
+            })
+            .await;
+        let plaintext: Vec<Self> = rows.into_iter().filter(|tf| Self::has_secret_data(tf.atype)).collect();
+        if plaintext.is_empty() {
+            return Ok(());
+        }
+        if crate::crypto::db_secrets_key().is_none() {
+            warn!(
+                "{} two-step login secrets are stored as plaintext, set `DATABASE_SECRETS_KEY` to encrypt them",
+                plaintext.len()
+            );
+            return Ok(());
+        }
+        for tf in &plaintext {
+            tf.save(conn).await?;
+        }
+        info!("Encrypted {} two-step login secrets with `DATABASE_SECRETS_KEY`", plaintext.len());
+        Ok(())
+    }
+
+    /// Refuses to start when secrets are encrypted but no key is configured: every affected 2FA method would fail.
+    pub async fn check_secrets_key(conn: &DbConn) -> EmptyResult {
+        if crate::crypto::db_secrets_key().is_some() {
+            return Ok(());
+        }
+        let encrypted: i64 = conn
+            .run(|conn| {
+                twofactor::table
+                    .filter(twofactor::data.like(format!("{}%", crate::crypto::DB_SECRET_PREFIX)))
+                    .count()
+                    .get_result(conn)
+                    .unwrap_or(0)
+            })
+            .await;
+        if encrypted > 0 {
+            err!(format!(
+                "{encrypted} two-step login secrets are encrypted, but `DATABASE_SECRETS_KEY` is not set. Configure the key \
+                 they were encrypted with, otherwise these users can't complete two-step login."
+            ))
+        }
+        Ok(())
+    }
+}
+
 /// Database methods
 impl TwoFactor {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+        let stored = self.for_storage();
+        let stored = &stored;
         db_run! { conn:
             sqlite, mysql {
                 match diesel::replace_into(twofactor::table)
-                    .values(self)
+                    .values(stored)
                     .execute(conn)
                 {
                     Ok(_) => Ok(()),
                     // Record already exists and causes a Foreign Key Violation because replace_into() wants to delete the record first.
                     Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _)) => {
                         diesel::update(twofactor::table)
-                            .filter(twofactor::uuid.eq(&self.uuid))
-                            .set(self)
+                            .filter(twofactor::uuid.eq(&stored.uuid))
+                            .set(stored)
                             .execute(conn)
                             .map_res("Error saving twofactor")
                     }
@@ -102,15 +215,15 @@ impl TwoFactor {
                 // We need to make sure we're not going to violate the unique constraint on user_uuid and atype.
                 // This happens automatically on other DBMS backends due to replace_into(). PostgreSQL does
                 // not support multiple constraints on ON CONFLICT clauses.
-                let _: () = diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&self.user_uuid)).filter(twofactor::atype.eq(&self.atype)))
+                let _: () = diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&stored.user_uuid)).filter(twofactor::atype.eq(&stored.atype)))
                     .execute(conn)
                     .map_res("Error deleting twofactor for insert")?;
 
                 diesel::insert_into(twofactor::table)
-                    .values(self)
+                    .values(stored)
                     .on_conflict(twofactor::uuid)
                     .do_update()
-                    .set(self)
+                    .set(stored)
                     .execute(conn)
                     .map_res("Error saving twofactor")
             }
@@ -135,6 +248,9 @@ impl TwoFactor {
                 .expect("Error loading twofactor")
         })
         .await
+        .into_iter()
+        .map(Self::decrypted)
+        .collect()
     }
 
     pub async fn find_by_user_and_type(user_uuid: &UserId, atype: TwoFactorType, conn: &DbConn) -> Option<Self> {
@@ -146,6 +262,7 @@ impl TwoFactor {
                 .ok()
         })
         .await
+        .map(Self::decrypted)
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
